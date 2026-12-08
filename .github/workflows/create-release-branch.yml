@@ -1,0 +1,111 @@
+name: Create release branch
+
+# Starts a release: branches release/v<next minor> from main, bumps the version file, and opens a draft PR.
+# GITHUB_TOKEN events do not start workflows, so CI runs when someone marks the PR ready for review.
+# That green CI run cuts the release (see deploy-production.yml).
+# The canary job runs each service's canary action against production configuration on the new branch.
+# It does not wait for approval and does not block the release.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-release-branch
+  cancel-in-progress: false
+
+jobs:
+  create-release-branch:
+    name: Create release branch from main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      branch: ${{ steps.bump.outputs.branch }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - id: bump
+        name: Bump minor version and open draft release PR
+        run: |
+          current="$(tr -d '[:space:]' < version)"
+          if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version file on main must contain x.y.z, found '$current'"
+            exit 1
+          fi
+          IFS=. read -r major minor _ <<< "$current"
+          next="$major.$((minor + 1)).0"
+          branch="release/v$next"
+
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "::error::$branch already exists"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "v$next" >/dev/null; then
+            echo "::error::tag v$next already exists"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          printf '%s\n' "$next" > version
+          git add version
+          git commit -m "release: v$next"
+          git push -u origin "$branch"
+          printf 'branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+
+          gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" \
+            --title "Release v$next" \
+            --body "Release candidate for v$next, branched from main with the version file bumped from $current. Mark this PR ready for review to start CI, which cuts v$next and waits for production approvals."
+
+  canary-discover:
+    name: Find canary services
+    needs: [create-release-branch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release-branch.outputs.branch }}
+      - id: find
+        run: |
+          if [ -d services ]; then
+            projects="$(find services -path '*/.github/actions/canary/action.yml' | cut -d/ -f2 | sort -u | jq -R . | jq -sc .)"
+          else
+            projects='[]'
+          fi
+          printf 'matrix={"project":%s}\n' "$projects" >> "$GITHUB_OUTPUT"
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+
+  canary:
+    name: Canary ${{ matrix.project }} in production
+    needs: [create-release-branch, canary-discover]
+    if: needs.canary-discover.outputs.matrix != '{"project":[]}'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.canary-discover.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release-branch.outputs.branch }}
+      - name: service-a canary in production
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/canary
+        with:
+          environment: production
+      - name: service-b canary in production
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/canary
+        with:
+          environment: production

@@ -1,0 +1,9 @@
+name: service-b unit tests
+description: Placeholder for service-b unit tests. Does not execute anything yet.
+
+runs:
+  using: composite
+  steps:
+    - name: Unit tests not enabled yet
+      shell: bash
+      run: echo "Unit tests for services/service-b are not enabled yet; skipping."

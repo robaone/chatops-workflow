@@ -1,0 +1,14 @@
+name: service-b deploy
+description: Placeholder for service-b deploy. Does not execute anything yet.
+
+inputs:
+  environment:
+    description: Target environment to deploy to, for example develop.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Deploy not enabled yet
+      shell: bash
+      run: echo "Deploy for services/service-b to ${{ inputs.environment }} is not enabled yet; skipping."

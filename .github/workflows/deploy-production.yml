@@ -1,0 +1,326 @@
+name: Release to production
+
+# A green CI run on a release/v<version> branch cuts release v<version> at that commit and
+# posts a what-ships summary on the release PR. Production deploys only after the engineering
+# manager and a developer from each changed service's owning teams approve the PR. A service
+# with no designated team accepts a developer from any team. The approver
+# map is read from the default branch, and approvals count only on the release commit.
+# After a successful deploy, each service's smoke action runs against production.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+
+jobs:
+  cut-release:
+    name: Cut release from release branch
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'release/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      sha: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Create or verify release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          branch_version="${HEAD_REF#release/v}"
+          file_version="$(tr -d '[:space:]' < version)"
+          if ! [[ "$file_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version file must contain x.y.z, found '$file_version'"
+            exit 1
+          fi
+          if [ "$branch_version" != "$file_version" ]; then
+            echo "::error::branch release/v$branch_version does not match version file ($file_version)"
+            exit 1
+          fi
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::CI run is not linked to a pull request"
+            exit 1
+          fi
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft)" = "true" ]; then
+            echo "::error::release PR #$PR_NUMBER is a draft. Mark it ready for review to cut the release."
+            exit 1
+          fi
+
+          tag="v$file_version"
+          if existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null)"; then
+            if [ "$existing" != "$HEAD_SHA" ]; then
+              echo "::error::$tag already points at $existing, not $HEAD_SHA. Bump the version instead."
+              exit 1
+            fi
+            echo "$tag already cut at $HEAD_SHA, redeploying."
+          else
+            gh release create "$tag" --target "$HEAD_SHA" --title "$tag" --generate-notes
+            echo "Cut $tag at $HEAD_SHA."
+          fi
+
+  summarize:
+    name: Summarize what ships
+    needs: [cut-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.cut-release.outputs.sha }}
+          fetch-depth: 0
+      - name: Post what ships to the release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.cut-release.outputs.sha }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          tag="v$(tr -d '[:space:]' < version)"
+          prev="$(git describe --tags --abbrev=0 "$HEAD_SHA^" 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            range="$prev..$HEAD_SHA"
+          else
+            range="$HEAD_SHA"
+          fi
+          body="$RUNNER_TEMP/what-ships.md"
+          {
+            printf '## %s ready for production review\n\n' "$tag"
+            printf -- '- Commit: %s\n' "$HEAD_SHA"
+            printf -- '- Previous release: %s\n\n' "${prev:-none}"
+            printf '### Commits\n\n'
+            git log -n 100 --no-merges --format='- %s (%h)' "$range"
+            if [ -n "$prev" ]; then
+              printf '\n### Areas changed\n\n'
+              git diff --name-only "$prev" "$HEAD_SHA" | cut -d/ -f1-2 | sort -u | sed 's/^/- /'
+            fi
+          } > "$body"
+          cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+
+  gate:
+    name: Check production approvals
+    needs: [cut-release]
+    if: >-
+      always() &&
+      (needs.cut-release.result == 'success' || needs.cut-release.result == 'skipped') &&
+      (
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          startsWith(github.event.workflow_run.head_branch, 'release/v')) ||
+        (github.event_name == 'pull_request_review' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.head.ref, 'release/v'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-gate-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+      sha: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_REF: ${{ github.event.workflow_run.head_branch || github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: release
+      - name: Check approvals on the release commit
+        id: check
+        working-directory: release
+        run: |
+          set -euo pipefail
+          tag="v${HEAD_REF#release/v}"
+          config="$GITHUB_WORKSPACE/default-branch/.github/release-approvers.json"
+          set_output() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          is_in() { grep -qxF -- "$1" <<< "$2"; }
+
+          if ! cut_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null)" || [ "$cut_sha" != "$HEAD_SHA" ]; then
+            echo "$tag is not cut at $HEAD_SHA yet. Waiting for a green CI run."
+            set_output ready false
+            exit 0
+          fi
+
+          status="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses" \
+            --jq '[.[] | select(.context == "release/production")] | first | .state // ""')"
+          if [ "$status" = pending ] || [ "$status" = success ]; then
+            echo "Production deploy for $HEAD_SHA is already $status."
+            set_output ready false
+            exit 0
+          fi
+
+          author="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.user.login | ascii_downcase')"
+          approved="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            | jq -s -r --arg sha "$HEAD_SHA" '
+                add // []
+                | [.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")]
+                | group_by(.user.login | ascii_downcase)
+                | map(max_by(.submitted_at))
+                | .[]
+                | select(.state == "APPROVED" and .commit_id == $sha)
+                | .user.login | ascii_downcase')"
+
+          prev="$(git describe --tags --abbrev=0 "$HEAD_SHA^" 2>/dev/null || true)"
+          base="${prev:-4b825dc642cb6eb9a060e54bf8d69288fbee4904}"
+          areas="$(git diff --name-only "$base" "$HEAD_SHA" | grep '^services/' | cut -d/ -f1-2 | sort -u || true)"
+
+          em_list="$(jq -r '.engineering_managers[] | ascii_downcase' "$config")"
+          non_author="$(printf '%s\n' "$approved" | grep -vxF -- "$author" || true)"
+          em_approved="$(printf '%s\n' "$non_author" | grep -xF -f <(printf '%s\n' "$em_list") || true)"
+          devs="$(printf '%s\n' "$non_author" | grep -vxF -f <(printf '%s\n' "$em_list") || true)"
+
+          missing=()
+          errors=()
+          if [ -z "$em_list" ]; then
+            errors+=("No engineering_managers listed in .github/release-approvers.json")
+          elif [ -z "$em_approved" ]; then
+            missing+=("Engineering manager approval from one of: $(tr '\n' ' ' <<< "$em_list")")
+          fi
+
+          owners_for() {
+            jq -r --arg a "$1" '. as $c | ($c.services[$a] // []) | map($c.teams[.] // []) | flatten | unique | .[] | ascii_downcase' "$config"
+          }
+          all_owners() {
+            jq -r '[.teams[][]] | unique | .[] | ascii_downcase' "$config"
+          }
+
+          require_developer() {
+            local label="$1" owners="$2" owner
+            if [ -z "$owners" ]; then
+              errors+=("No approvers listed for $label in .github/release-approvers.json")
+              return
+            fi
+            while IFS= read -r owner; do
+              if [ -n "$owner" ] && is_in "$owner" "$devs"; then
+                return
+              fi
+            done <<< "$owners"
+            missing+=("Developer approval from one of: $(tr '\n' ' ' <<< "$owners")")
+          }
+
+          if [ -z "$areas" ]; then
+            require_developer "any service" "$(all_owners)"
+          else
+            while IFS= read -r area; do
+              [ -n "$area" ] || continue
+              if jq -e --arg a "$area" '(.services[$a] // []) | length == 0' "$config" > /dev/null; then
+                require_developer "$area" "$(all_owners)"
+              else
+                require_developer "$area" "$(owners_for "$area")"
+              fi
+            done <<< "$areas"
+          fi
+
+          if [ "${#errors[@]}" -gt 0 ]; then
+            printf '::error::%s\n' "${errors[@]}"
+            exit 1
+          fi
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            {
+              printf '### Waiting on production approval for %s\n\n' "$tag"
+              printf -- '- %s\n' "${missing[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Waiting on approvals for $tag."
+            set_output ready false
+            exit 0
+          fi
+
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state=pending -f context=release/production -f description="Production deploy approved" >/dev/null
+          printf '### Approved for production: %s\n\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+          set_output ready true
+
+  deploy:
+    name: Deploy services to production
+    needs: [gate]
+    if: needs.gate.outputs.ready == 'true'
+    uses: ./.github/workflows/deploy-services.yml
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    with:
+      environment: production
+      ref: ${{ needs.gate.outputs.sha }}
+
+  smoke:
+    name: Smoke ${{ matrix.project }} in production
+    needs: [gate, deploy]
+    if: needs.deploy.result == 'success' && needs.deploy.outputs.matrix != ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.deploy.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: service-a smoke in production
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/smoke
+        with:
+          environment: production
+      - name: service-b smoke in production
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/smoke
+        with:
+          environment: production
+
+  record-deployment:
+    name: Record production deploy status
+    needs: [gate, deploy, smoke]
+    if: always() && needs.gate.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ needs.gate.outputs.sha }}
+      DEPLOY_RESULT: ${{ needs.deploy.result }}
+      SMOKE_RESULT: ${{ needs.smoke.result }}
+    steps:
+      - name: Set release/production status
+        run: |
+          state=failure
+          if [ "$DEPLOY_RESULT" = success ] && [ "$SMOKE_RESULT" = success ]; then
+            state=success
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state="$state" -f context=release/production -f description="Production deploy $DEPLOY_RESULT, smoke $SMOKE_RESULT" >/dev/null

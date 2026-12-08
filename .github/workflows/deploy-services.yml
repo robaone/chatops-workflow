@@ -1,0 +1,62 @@
+name: Deploy services
+
+# Runs each service's deploy action for one environment. Called by the production release workflow.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      ref:
+        type: string
+        required: true
+    outputs:
+      matrix:
+        description: Deployed services as a JSON matrix.
+        value: ${{ jobs.initialize-services.outputs.matrix }}
+
+permissions:
+  contents: read
+
+jobs:
+  initialize-services:
+    name: Initialize services
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+      - id: init
+        uses: robaone/initialize-action@v0.6.3
+        with:
+          project-root: services
+          script-version: 0.6.3
+    outputs:
+      matrix: ${{ steps.init.outputs.matrix }}
+
+  deploy:
+    name: Deploy ${{ matrix.project }} to ${{ inputs.environment }}
+    needs: [initialize-services]
+    if: ${{ needs.initialize-services.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-services.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: service-a deploy to ${{ inputs.environment }}
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/deploy
+        with:
+          environment: ${{ inputs.environment }}
+      - name: service-b deploy to ${{ inputs.environment }}
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/deploy
+        with:
+          environment: ${{ inputs.environment }}

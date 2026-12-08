@@ -1,0 +1,271 @@
+name: Deploy PR to Develop
+
+# ChatOps: comment `deploy to develop`, `deploy develop`, `deploy to dev`,
+# `deploy dev`, or `develop deploy` on a pull request to rebuild develop_auto
+# (main + open PRs already in develop + this PR) and replace develop with it.
+# Append `dry-run` or `dry run` to build without pushing (e.g. `deploy dev dry run`).
+# issue_comment workflows always run from the default branch (main).
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Authorize and resolve PR
+    if: >
+      github.event.issue.pull_request != null &&
+      (contains(github.event.comment.body, 'deploy to dev') ||
+       contains(github.event.comment.body, 'deploy develop') ||
+       contains(github.event.comment.body, 'deploy dev') ||
+       contains(github.event.comment.body, 'develop deploy'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    outputs:
+      matched: ${{ steps.match.outputs.matched }}
+      pr_number: ${{ steps.pr.outputs.number }}
+      pr_branch: ${{ steps.pr.outputs.branch }}
+      dry_run: ${{ steps.match.outputs.dry_run }}
+    steps:
+      - name: Match ChatOps command
+        id: match
+        uses: actions/github-script@v7
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        with:
+          script: |
+            const normalized = (process.env.COMMENT_BODY || '').trim().toLowerCase();
+            const match = normalized.match(/^(deploy(?: to)? (?:develop|dev)|develop deploy)(?: (dry[- ]run))?$/);
+            if (!match) {
+              core.setOutput('matched', 'false');
+              core.setOutput('dry_run', 'false');
+              return;
+            }
+            core.setOutput('matched', 'true');
+            core.setOutput('dry_run', match[2] ? 'true' : 'false');
+
+      - name: Verify commenter has write access
+        if: steps.match.outputs.matched == 'true'
+        uses: actions/github-script@v7
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.actor,
+            });
+            if (!['admin', 'write', 'maintain'].includes(data.permission)) {
+              const reason = `@${context.actor} lacks write access (permission: ${data.permission}).`;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: `❌ **Deploy to develop rejected**\n\n${reason}\n\n**Workflow run:** ${process.env.RUN_URL}`,
+              });
+              core.setFailed(reason);
+            }
+
+      - name: Resolve PR and block forks
+        if: steps.match.outputs.matched == 'true'
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            const fail = async (reason) => {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: `❌ **Deploy to develop rejected**\n\n${reason}\n\n**Workflow run:** ${process.env.RUN_URL}`,
+              });
+              core.setFailed(reason);
+            };
+            if (pr.state !== 'open') return fail('This pull request is not open.');
+            if (pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              return fail('Pull requests from forks are not supported.');
+            }
+            core.setOutput('number', String(context.issue.number));
+            core.setOutput('branch', pr.head.ref);
+
+  deploy:
+    name: Build develop_auto and replace develop
+    needs: gate
+    if: needs.gate.outputs.matched == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One deploy at a time. Job level so unrelated comments never join the queue.
+    concurrency:
+      group: deploy-develop
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+      PR_BRANCH: ${{ needs.gate.outputs.pr_branch }}
+      DRY_RUN: ${{ needs.gate.outputs.dry_run }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Post started comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const dry = process.env.DRY_RUN === 'true';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: `🚀 **Deploy to develop ${dry ? '(dry run) ' : ''}started**\n\nRebuilding \`develop_auto\` from \`main\`.\n\n**Workflow run:** ${process.env.RUN_URL}`,
+            });
+
+      # Explicit checkout: an issue_comment run would otherwise only see main.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build develop_auto and replace develop
+        id: build
+        run: .github/scripts/build-develop-auto.sh
+
+      # Pushes made with GITHUB_TOKEN do not trigger push workflows, so CI is
+      # dispatched explicitly against the new develop tip.
+      - name: Run CI on develop
+        if: success() && env.DRY_RUN != 'true'
+        run: gh workflow run ci.yml --ref develop
+
+      - name: Post success comment
+        if: success()
+        uses: actions/github-script@v7
+        env:
+          INCLUDED: ${{ steps.build.outputs.included_prs }}
+          SHA: ${{ steps.build.outputs.sha }}
+        with:
+          script: |
+            const dry = process.env.DRY_RUN === 'true';
+            const prs = process.env.INCLUDED.split(' ').map((n) => `#${n}`).join(', ');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: [
+                dry ? '🧪 **Dry run succeeded, nothing pushed**' : '✅ **develop updated**',
+                '',
+                `\`develop_auto\` built at \`${process.env.SHA.slice(0, 7)}\` with: ${prs}`,
+                '',
+                `**Workflow run:** ${process.env.RUN_URL}`,
+              ].join('\n'),
+            });
+
+      # After the success comment so polling for the run never delays it.
+      - name: Confirm CI started on develop
+        if: success() && env.DRY_RUN != 'true'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const sha = process.env.SHA;
+            let run;
+            for (let attempt = 0; attempt < 24 && !run; attempt++) {
+              if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 5000));
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner,
+                repo,
+                workflow_id: 'ci.yml',
+                branch: 'develop',
+                event: 'workflow_dispatch',
+                per_page: 10,
+              });
+              run = data.workflow_runs.find((candidate) => candidate.head_sha === sha);
+            }
+            const short = sha.slice(0, 7);
+            const body = run
+              ? [
+                  `**CI started on \`develop\`** at \`${short}\`.`,
+                  '',
+                  `**CI run:** ${run.html_url}`,
+                ].join('\n')
+              : [
+                  `**CI dispatched on \`develop\` at \`${short}\`, but the run has not appeared yet.**`,
+                  '',
+                  `Check the [CI workflow runs](${context.serverUrl}/${owner}/${repo}/actions/workflows/ci.yml).`,
+                ].join('\n');
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body,
+            });
+
+      - name: Post conflict comment
+        if: failure() && steps.build.outputs.conflict_pr != ''
+        uses: actions/github-script@v7
+        env:
+          CONFLICT_PR: ${{ steps.build.outputs.conflict_pr }}
+          CONFLICT_BRANCH: ${{ steps.build.outputs.conflict_branch }}
+          CONFLICT_FILES: ${{ steps.build.outputs.conflict_files }}
+          CONFLICT_WITH: ${{ steps.build.outputs.conflict_with }}
+        with:
+          script: |
+            const files = process.env.CONFLICT_FILES.split(',').filter(Boolean).join('\n');
+            const conflictWith = process.env.CONFLICT_WITH
+              ? process.env.CONFLICT_WITH.split(',').filter(Boolean).map((n) => `#${n}`).join(', ')
+              : '';
+            const summary = conflictWith
+              ? `PR #${process.env.CONFLICT_PR} (\`${process.env.CONFLICT_BRANCH}\`) conflicts with earlier PR(s) already in \`develop\`: ${conflictWith}.`
+              : `PR #${process.env.CONFLICT_PR} (\`${process.env.CONFLICT_BRANCH}\`) conflicts with \`main\`.`;
+            const advice = conflictWith
+              ? `\`develop\` was not changed. Rebase or resolve against ${conflictWith} (or close the conflicting PR), push, then comment \`deploy to develop\` again.`
+              : '`develop` was not changed. Merge `main` into the conflicting branch, resolve, push, then comment \`deploy to develop\` again.';
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: [
+                '❌ **Deploy to develop failed: merge conflict**',
+                '',
+                `\`develop_auto\` could not be built. ${summary}`,
+                '',
+                '```',
+                files,
+                '```',
+                '',
+                advice,
+                '',
+                `**Workflow run:** ${process.env.RUN_URL}`,
+              ].join('\n'),
+            });
+
+      - name: Post failure comment
+        if: (failure() && steps.build.outputs.conflict_pr == '') || cancelled()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const state = '${{ job.status }}' === 'cancelled' ? '⚠️ **Deploy to develop cancelled**' : '❌ **Deploy to develop failed**';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: `${state}\n\n\`develop\` may be unchanged. See the run for details.\n\n**Workflow run:** ${process.env.RUN_URL}`,
+            });

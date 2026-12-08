@@ -1,0 +1,9 @@
+name: service-a feature tests
+description: Placeholder for service-a feature tests. Does not execute anything yet.
+
+runs:
+  using: composite
+  steps:
+    - name: Feature tests not enabled yet
+      shell: bash
+      run: echo "Feature tests for services/service-a are not enabled yet; skipping."

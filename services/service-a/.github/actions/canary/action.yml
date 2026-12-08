@@ -1,0 +1,14 @@
+name: service-a canary
+description: Placeholder for service-a canary checks against production configuration. Does not execute anything yet.
+
+inputs:
+  environment:
+    description: Target environment whose configuration the canary checks, for example production.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Canary checks not enabled yet
+      shell: bash
+      run: echo "Canary checks for services/service-a in ${{ inputs.environment }} are not enabled yet; skipping."

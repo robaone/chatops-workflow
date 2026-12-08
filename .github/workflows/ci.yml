@@ -1,0 +1,146 @@
+name: CI
+
+# Jobs report which project changed. The services and tools jobs dispatch each project's unit-test action, one if-gated step per project. The service-feature-tests job dispatches each service's feature-test action the same way. The service-deploy job runs each service's deploy action on develop after all tests pass. The service-integration-develop job then runs each service's integration action on develop after its deploy succeeds.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+
+jobs:
+  initialize-services:
+    name: Initialize services
+    # Skipped on draft PRs unless labeled `test`. Skipped required checks count as passing.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'test') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: init
+        uses: robaone/initialize-action@v0.6.3
+        with:
+          project-root: services
+          script-version: 0.6.3
+    outputs:
+      matrix: ${{ steps.init.outputs.matrix }}
+
+  initialize-tools:
+    name: Initialize tools
+    # Skipped on draft PRs unless labeled `test`. Skipped required checks count as passing.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'test') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: init
+        uses: robaone/initialize-action@v0.6.3
+        with:
+          project-root: tools
+          script-version: 0.6.3
+    outputs:
+      matrix: ${{ steps.init.outputs.matrix }}
+
+  services:
+    name: Service ${{ matrix.project }}
+    needs: [initialize-services]
+    if: ${{ needs.initialize-services.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-services.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Triggered
+        if: ${{ matrix.project != '.' }}
+        run: echo "CI triggered for services/${{ matrix.project }} (no tests or build run)"
+      - name: service-a unit tests
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/unit-test
+      - name: service-b unit tests
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/unit-test
+
+  tools:
+    name: Tool ${{ matrix.project }}
+    needs: [initialize-tools]
+    if: ${{ needs.initialize-tools.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-tools.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: tool-a unit tests
+        if: ${{ matrix.project == 'tool-a' }}
+        uses: ./tools/tool-a/.github/actions/unit-test
+
+  service-feature-tests:
+    name: Service feature tests ${{ matrix.project }}
+    needs: [initialize-services]
+    if: ${{ needs.initialize-services.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-services.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: service-a feature tests
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/feature-test
+      - name: service-b feature tests
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/feature-test
+
+  service-deploy-develop:
+    name: Deploy to develop ${{ matrix.project }}
+    needs: [initialize-services, services, tools, service-feature-tests]
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/develop' && needs.initialize-services.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-services.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: service-a deploy to develop
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/deploy
+        with:
+          environment: develop
+      - name: service-b deploy to develop
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/deploy
+        with:
+          environment: develop
+
+  service-integration-develop:
+    name: Integration ${{ matrix.project }} on develop
+    needs: [initialize-services, service-deploy-develop]
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/develop' && needs.initialize-services.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.initialize-services.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: service-a integration on develop
+        if: ${{ matrix.project == 'service-a' }}
+        uses: ./services/service-a/.github/actions/integration
+        with:
+          environment: develop
+      - name: service-b integration on develop
+        if: ${{ matrix.project == 'service-b' }}
+        uses: ./services/service-b/.github/actions/integration
+        with:
+          environment: develop

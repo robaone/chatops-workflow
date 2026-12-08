@@ -1,0 +1,36 @@
+name: Release branch
+
+# A release/v<version> branch must ship a version file with the same version.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  version-match:
+    name: Version file matches release branch
+    if: ${{ startsWith(github.head_ref, 'release/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Compare version file with branch name
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          branch_version="${HEAD_REF#release/v}"
+          file_version="$(tr -d '[:space:]' < version)"
+          if ! [[ "$file_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version file must contain x.y.z, found '$file_version'"
+            exit 1
+          fi
+          if [ "$branch_version" != "$file_version" ]; then
+            echo "::error::branch release/v$branch_version does not match version file ($file_version)"
+            exit 1
+          fi

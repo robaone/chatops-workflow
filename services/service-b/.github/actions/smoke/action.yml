@@ -1,0 +1,14 @@
+name: service-b smoke
+description: Placeholder for service-b smoke tests. Does not execute anything yet.
+
+inputs:
+  environment:
+    description: Target environment to smoke test, for example production.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Smoke tests not enabled yet
+      shell: bash
+      run: echo "Smoke tests for services/service-b in ${{ inputs.environment }} are not enabled yet; skipping."

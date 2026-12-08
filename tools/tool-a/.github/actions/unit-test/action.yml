@@ -1,0 +1,9 @@
+name: tool-a unit tests
+description: Placeholder for tool-a unit tests. Does not execute anything yet.
+
+runs:
+  using: composite
+  steps:
+    - name: Unit tests not enabled yet
+      shell: bash
+      run: echo "Unit tests for tools/tool-a are not enabled yet; skipping."

@@ -1,0 +1,11 @@
+{
+  "engineering_managers": ["manager-one"],
+  "teams": {
+    "team-a": ["dev-one", "dev-two"],
+    "team-b": ["dev-three"]
+  },
+  "services": {
+    "services/service-a": ["team-a"],
+    "services/service-b": ["team-b"]
+  }
+}

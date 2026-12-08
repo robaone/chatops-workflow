@@ -1,0 +1,14 @@
+name: service-b integration
+description: Placeholder for service-b integration tests. Does not execute anything yet.
+
+inputs:
+  environment:
+    description: Target environment to integration test, for example develop.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Integration tests not enabled yet
+      shell: bash
+      run: echo "Integration tests for services/service-b in ${{ inputs.environment }} are not enabled yet; skipping."
